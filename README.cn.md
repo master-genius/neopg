@@ -614,13 +614,6 @@ NeoPG 3.0 将整个包与全部源码迁移到原生 ESM，并把内置驱动升
 *   若你把旧文档里的 `required: true` 抄进了 schema，请注意代码从未读取过该字段。
     写入时校验请用 `validate`，列约束请用 `notNull`。
 
-### 3.0.1
-
-*   内置驱动同步上游 postgres.js 4.1.1：事务结束后再通过该作用域发起的查询会被拒绝
-    （`UNSAFE_TRANSACTION`），而不是悄悄跑到池中的其它连接上；simple 协议下没有行描述的语句
-    不再设置 `result.columns`；`toCamel` / `toPascal` 正确处理空串与结尾下划线；错误堆栈处理更稳健。
-*   文档：模型示例改为真实的 ESM 与 CJS 两种写法，并用 `validate` + `notNull` 替换掉了无效的 `required` 字段。
-
 ---
 
 ## License

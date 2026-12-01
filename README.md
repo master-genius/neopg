@@ -622,16 +622,6 @@ vendored driver to postgres.js v4.
     read by the code. Use `validate` for write-time checks and `notNull` for the column
     constraint instead.
 
-### 3.0.1
-
-*   Synced the bundled driver with upstream postgres.js 4.1.1: transaction scopes now
-    reject queries issued after the transaction has ended (`UNSAFE_TRANSACTION`) instead
-    of silently running them on another pooled connection; `result.columns` is no longer
-    set for simple-protocol statements without a row description; `toCamel` / `toPascal`
-    handle empty strings and trailing underscores; safer error stack handling.
-*   Documentation: the model examples now show real ESM and CommonJS forms, and the
-    ineffective `required` field was replaced with `validate` plus `notNull`.
-
 ---
 
 ## License
