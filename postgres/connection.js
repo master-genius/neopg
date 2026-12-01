@@ -29,16 +29,18 @@ export function Connection(ready, options, events) {
       , defer = timers.nextTick || process.nextTick
       , { transform } = options
       , sent = []
+      , unflushed = []
       , pending = []
       , running = new Set()
       , open = new Set()
       , prepared = new Map()
+      , plains = new WeakMap()
       , out = p.Writer()
       , frames = p.Frames(frame, socket.shared, error => (connection.fatal = error, socket.destroy()))
 
-  let blocker = null
-    , stash = null
+  let stash = null
     , heard = timers.now()
+    , at = heard
     , rolling = false
     , fence = null
     , drained = null
@@ -49,8 +51,6 @@ export function Connection(ready, options, events) {
     , portals = 0
     , traced = 0
     , epoch = 0
-    , headSince = 0
-    , notables = 0
 
   const connection = {
     id: ids++,
@@ -59,13 +59,29 @@ export function Connection(ready, options, events) {
     backend: ready.backend,
     parameters: ready.parameters,
     prepared,
+    sent,
+    pending,
+    status,
+    closed: null,
+    closing: false,
+    blocker: null,
+    headSince: 0,
+    weight: 0,
+    heavies: 0,
+    notables: 0,
     lease: null,
-    get status() { return status },
-    get inflight() { return sent.length + pending.length },
-    get exclusive() { return !!blocker && exclusive(blocker) },
-    get copying() { return !!blocker && blocker.streaming && blocker.open },
-    get closed() { return closed },
-    get closing() { return !!closing },
+    loading: false,
+    typing: null,
+    releasing: false,
+    retiring: false,
+    retired: null,
+    index: 0,
+    idleSince: 0,
+    idleTimer: null,
+    lifeTimer: null,
+    fatal: null,
+    uncertain: false,
+    onended: null,
     send,
     batch,
     simple,
@@ -76,13 +92,10 @@ export function Connection(ready, options, events) {
     destroy,
     go,
     ref: () => socket.ref(),
-    unref: () => socket.unref(),
-    backlog,
-    heavy,
-    get notable() { return notables > 0 }
+    unref: () => socket.unref()
   }
 
-  socket.ondata = x => (heard = timers.now(), frames.push(x))
+  socket.ondata = x => (heard = at = timers.now(), frames.push(x))
   socket.ondrain = ondrain
   socket.onclose = onclose
   ready.rest && ready.rest.length && frames.push(ready.rest)
@@ -106,6 +119,7 @@ export function Connection(ready, options, events) {
 
   function flush() {
     flushing = false
+    unflushed.length && stamp()
     if (closed)
       return (out.take(), true)
 
@@ -122,12 +136,8 @@ export function Connection(ready, options, events) {
       || (x.alone && !x.done)
   }
 
-  function exclusive(x) {
-    return x.flushing || x.streaming || x.alone
-  }
-
   function refresh() {
-    blocker && !holds(blocker) && (blocker = null)
+    connection.blocker && !holds(connection.blocker) && (connection.blocker = null)
     release()
   }
 
@@ -135,7 +145,7 @@ export function Connection(ready, options, events) {
     if (closed)
       return settleError(x, copy(closed))
 
-    if (blocker && blocker.streaming && blocker.open)
+    if (connection.blocker && connection.blocker.streaming && connection.blocker.open)
       return settleError(x, Errors.generic('COPY_IN_PROGRESS', 'You cannot execute queries during copy'))
 
     x.query && (x.query.state = connection.backend)
@@ -143,7 +153,7 @@ export function Connection(ready, options, events) {
       pending.splice(pending.indexOf(fence), 0, x)
     else if (x.ends && open.size)
       pending.push(fence = x)
-    else if (blocker || pending.length)
+    else if (connection.blocker || pending.length)
       pending.push(x)
     else
       return (write(x), schedule())
@@ -152,7 +162,7 @@ export function Connection(ready, options, events) {
   }
 
   function release() {
-    while (!blocker && pending.length && pending[0] !== fence)
+    while (!connection.blocker && pending.length && pending[0] !== fence)
       write(pending.shift())
 
     schedule()
@@ -173,8 +183,8 @@ export function Connection(ready, options, events) {
     if (result === held) {
       out.truncate(mark)
       x.loose = false
-      blocker = sent.find(y => y.gate && holds(y)) || null
-      blocker && blocker.nosync && !blocker.flushed && (blocker.flushed = true, p.flush(out), schedule())
+      connection.blocker = sent.find(y => y.gate && holds(y)) || null
+      connection.blocker && connection.blocker.nosync && !connection.blocker.flushed && (connection.blocker.flushed = true, p.flush(out), schedule())
       return pending.unshift(x)
     }
 
@@ -191,7 +201,7 @@ export function Connection(ready, options, events) {
         abort(x)
       } else if (!x.own || x.kind === 'step' || !connection.lease) {
         x.kind = 'local'
-        x.cost >= notable && notables--
+        uncost(x)
         x.cost = undefined
         return sent.length === 0 ? queueMicrotask(() => settle(x)) : sent.push(x)
       } else {
@@ -207,9 +217,9 @@ export function Connection(ready, options, events) {
     x.query && (x.query.active = sent.length === 0)
     x.ends && epoch++
     x.epoch = epoch
-    options.scheduler && sent.length === 0 && (headSince = timers.now())
+    options.scheduler && sent.length === 0 && (connection.headSince = timers.now())
     sent.push(x)
-    holds(x) && (blocker = x)
+    holds(x) && (connection.blocker = x)
     x.trace && wrote(x)
   }
 
@@ -316,7 +326,7 @@ export function Connection(ready, options, events) {
     x.done = true
     x.open = false
     x.trace && traced--
-    blocker === x && (blocker = null)
+    connection.blocker === x && (connection.blocker = null)
     settle(x)
     const next = sent[0]
     if (next && next.query) {
@@ -343,7 +353,7 @@ export function Connection(ready, options, events) {
         sent.splice(i, 1)
         synced = synced || (!y.nosync && y.synced)
         drop(y)
-        blocker === y && (blocker = null)
+        connection.blocker === y && (connection.blocker = null)
       } else {
         i++
       }
@@ -363,7 +373,7 @@ export function Connection(ready, options, events) {
       y.entry && y.entry.owner === y && y.entry.state === 'parsing' && (y.entry.state = 'stale')
       y.done = true
       y.trace && traced--
-      y.cost >= notable && notables--
+      uncost(y)
       settleError(y, skipped(error, b.parts.indexOf(y.query)))
     }
   }
@@ -371,53 +381,35 @@ export function Connection(ready, options, events) {
   function cost(x) {
     const { query } = x
     query.cost && !query.cursorFn && !query.streaming && (x.cost = query.cost.est === undefined ? unknown : query.cost.est)
-    x.cost >= notable && notables++
+    if (x.cost === undefined)
+      return
+
+    connection.weight += x.cost
+    x.cost >= slow && connection.heavies++
+    x.cost >= notable && connection.notables++
+  }
+
+  function uncost(x) {
+    if (x.cost === undefined)
+      return
+
+    connection.weight -= x.cost
+    x.cost >= slow && connection.heavies--
+    x.cost >= notable && connection.notables--
   }
 
   function timed(x) {
-    const t = timers.now()
+    const t = at
 
     if (x.cost !== undefined) {
-      x.cost >= notable && notables--
-      const sample = t - headSince
+      uncost(x)
+      const sample = t - connection.headSince
           , c = x.query.cost
       c.est = c.est === undefined || sample > c.est ? sample : c.est + (sample - c.est) * 0.1
       events.ontimed && events.ontimed(sample, t)
     }
 
-    headSince = t
-  }
-
-  function backlog(t) {
-    let w = 0
-    for (let i = 0; i < sent.length; i++) {
-      const e = sent[i].cost || 0
-      if (i === 0) {
-        const elapsed = t - headSince
-        w += elapsed < e ? e - elapsed : elapsed
-      } else {
-        w += e
-      }
-    }
-
-    for (let i = 0; i < pending.length; i++)
-      w += pending[i].cost || 0
-
-    return w
-  }
-
-  function heavy() {
-    for (let i = 0; i < sent.length; i++) {
-      if (sent[i].cost >= slow)
-        return true
-    }
-
-    for (let i = 0; i < pending.length; i++) {
-      if (pending[i].cost >= slow)
-        return true
-    }
-
-    return false
+    connection.headSince = t
   }
 
   function extended(x) {
@@ -474,7 +466,7 @@ export function Connection(ready, options, events) {
     }
 
     x.learn = true
-    x.values = typed ? serialize(built.oids, built, x.fresh || {}) : untyped(built)
+    x.values = typed ? serialize(built.oids, built, x.fresh || {}) : untyped(x, built)
     run(x, name)
   }
 
@@ -501,19 +493,25 @@ export function Connection(ready, options, events) {
       return false
 
     const { oids, values } = built
+        , seen = x.statement.seen.params
     for (let i = 0; i < oids.length; i++) {
-      if (!oids[i] && values[i] !== null && !(typeof values[i] === 'number' && isFinite(values[i])))
+      if (!oids[i] && values[i] !== null && !(seen && typeof values[i] === 'number' && isFinite(values[i])))
         return false
     }
     return x.loose = true
   }
 
-  function untyped(built) {
+  function untyped(x, built) {
     const { oids, values } = built
+        , seen = x.statement.seen.params
         , out = new Array(values.length)
 
-    for (let i = 0; i < values.length; i++)
-      out[i] = values[i] === null ? null : oids[i] ? events.serializer(oids[i])(values[i]) : '' + values[i]
+    for (let i = 0; i < values.length; i++) {
+      out[i] = values[i] === null ? null
+        : oids[i] ? events.serializer(oids[i])(values[i])
+        : seen && dated(seen[i]) ? events.serializer(seen[i])(values[i])
+        : '' + values[i]
+    }
 
     return out
   }
@@ -564,7 +562,7 @@ export function Connection(ready, options, events) {
   }
 
   function serialize(oids, built, cache) {
-    const serializers = cache.serializers || (cache.serializers = oids.map(events.serializer))
+    const serializers = cache.serializers || (cache.serializers = oids.map((x, i) => events.serializer(built.oids[i] || x)))
         , values = built.values
         , out = new Array(values.length)
 
@@ -583,6 +581,9 @@ export function Connection(ready, options, events) {
   function described(x) {
     x.describing = false
     x.described = true
+    if (x.halted)
+      return (x.own = x.halted, sync(x, !!connection.lease))
+
     const { built } = x.query.wire
         , name = x.statement.name
         , params = x.params || []
@@ -671,7 +672,7 @@ export function Connection(ready, options, events) {
     if (i !== -1) {
       const [x] = pending.splice(i, 1)
       x === fence && (fence = null)
-      x.cost >= notable && notables--
+      uncost(x)
       settleError(x, Errors.generic('57014', 'canceling statement due to user request'))
       release()
       return Promise.resolve()
@@ -680,6 +681,9 @@ export function Connection(ready, options, events) {
     const x = sent.find(x => x.query === query || x.for === query)
     if (!x)
       return Promise.resolve()
+
+    if (x.describing && (x === sent[0] || !query.timedOut))
+      return (x.halted = Errors.generic('57014', 'canceling statement due to user request'), Promise.resolve())
 
     if (x === sent[0] && x.completed)
       return (expect(x), Promise.resolve())
@@ -758,8 +762,13 @@ export function Connection(ready, options, events) {
 
   function cancelBatch(query) {
     const x = sent.find(x => x.batch && x.batch.query === query)
-    if (x)
-      return x === sent[0] ? cancelling(x) : new Promise((resolve, reject) => x.cancel = { resolve, reject })
+    if (x) {
+      if (x === sent[0])
+        return cancelling(x)
+
+      quiet(x)
+      return new Promise((resolve, reject) => x.cancel = { resolve, reject })
+    }
 
     const first = pending.find(x => x.batch && x.batch.query === query)
     if (first) {
@@ -770,7 +779,7 @@ export function Connection(ready, options, events) {
   }
 
   function close() {
-    closing || (closing = new Promise(r => {
+    closing || (connection.closing = true, closing = new Promise(r => {
       connection.onended = r
       idle() && terminate()
     }))
@@ -790,7 +799,7 @@ export function Connection(ready, options, events) {
   }
 
   function destroy(error) {
-    closing || (closing = Promise.resolve())
+    closing || (connection.closing = true, closing = Promise.resolve())
     socket.destroy(error)
   }
 
@@ -799,14 +808,16 @@ export function Connection(ready, options, events) {
       return
 
     out.take()
-    blocker = null
+    connection.blocker = null
     fence = null
-    notables = 0
+    connection.notables = 0
+    connection.weight = 0
+    connection.heavies = 0
     const head = sent[0]
         , failed = head && head.error && head.error.severity === 'FATAL' ? head.error : null
         , fatal = connection.fatal || failed
     connection.uncertain = !!(fatal && head && head.ends)
-    closed = Errors.connection(closing ? 'CONNECTION_DESTROYED' : 'CONNECTION_CLOSED', options, ready.host, ready.port)
+    connection.closed = closed = Errors.connection(closing ? 'CONNECTION_DESTROYED' : 'CONNECTION_CLOSED', options, ready.host, ready.port)
     closed.cause = fatal || error || undefined
     sent.concat(pending).forEach(x => x.cancel && x.cancel.resolve())
     sent.splice(0).forEach(x => {
@@ -847,7 +858,14 @@ export function Connection(ready, options, events) {
     trace.connection = connection.id
     trace.host = connection.host
     trace.port = connection.port
-    trace.sent = now()
+    unflushed.push(trace)
+  }
+
+  function stamp() {
+    const at = now()
+    for (const trace of unflushed)
+      trace.sent = at
+    unflushed.length = 0
   }
 
   function first() {
@@ -871,8 +889,14 @@ export function Connection(ready, options, events) {
       return
 
     const { type, x } = stash
+    at = timers.now()
     dispatch(type, x, 0, x.length)
     stash = null
+    wake()
+  }
+
+  function wake() {
+    at = timers.now()
     frames.resume()
   }
 
@@ -906,7 +930,7 @@ export function Connection(ready, options, events) {
       const x = sent[0]
       x ? fail(x, error) : destroy(error)
     }
-    blocker && !holds(blocker) && (blocker = null, release())
+    connection.blocker && !holds(connection.blocker) && (connection.blocker = null, release())
     out.length && schedule()
   }
 
@@ -933,13 +957,14 @@ export function Connection(ready, options, events) {
     x.bound = true
     if (!x.columns && x.entry) {
       x.columns = x.entry.columns
-      x.result.columns = x.columns
+      x.result.columns = shown(x, x.columns)
     }
   }
 
   function ParameterDescription(x, start) {
     const item = sent[0]
     item.params = p.parameterDescription(x, start)
+    item.statement && item.statement.seen && (item.statement.seen.params = item.params)
     item.loose && item.entry && item.entry.owner === item && item.entry.oids === null && (item.entry.oids = item.params)
     logged(item, item.params)
   }
@@ -958,7 +983,7 @@ export function Connection(ready, options, events) {
       x.result = new Result()
     }
     x.columns = columns
-    x.result.columns = columns
+    x.result.columns = shown(x, columns)
     if (x.learn) {
       x.learn = false
       x.entry && x.entry.owner === x && (x.entry.columns = columns, learned(x.entry, x.statement))
@@ -968,22 +993,34 @@ export function Connection(ready, options, events) {
 
   function column(name, table, number, type) {
     const parser = events.parser(type)
-    return {
-      name: transform.column.from ? transform.column.from(name) : name,
-      parser: parser.identity ? null : parser,
-      decode: events.decoder(type, parser),
-      table,
-      number,
-      type
-    }
+        , x = {
+          name: transform.column.from ? transform.column.from(name) : name,
+          parser: parser.identity ? null : parser,
+          decode: events.decoder(type, parser),
+          table,
+          number,
+          type
+        }
+    transform.column.from && (x._name = name)
+    return x
+  }
+
+  function shown(x, columns) {
+    if (!x.query || !x.query.untransformed || !columns)
+      return columns
+    let plain = plains.get(columns)
+    plain || plains.set(columns, plain = transform.column.from ? columns.map(c => ({ ...c, name: c._name })) : columns.slice())
+    return plain
   }
 
   function DataRow(x, start) {
     const item = sent[0]
         , { query } = item
         , raw = query.isRaw
-        , from = raw !== true ? transform.value.from : null
-        , shape = item.shaped === item.columns ? item.reader : (item.shaped = item.columns, item.reader = query.ownParsers && raw !== true ? Parsed(item.columns, query.ownParsers) : Rows(item.columns))
+        , from = raw !== true && !query.untransformed ? transform.value.from : null
+        , shape = item.shaped === item.columns ? item.reader : (item.shaped = item.columns, item.reader = query.ownParsers && raw !== true
+          ? Parsed(shown(item, item.columns), query.ownParsers, events.decoder)
+          : Rows(shown(item, item.columns)))
         , columns = shape.columns
         , fast = raw !== true && read(shape, !!raw, text, from)
         , n = columns.length
@@ -1015,7 +1052,7 @@ export function Connection(ready, options, events) {
       }
     }
 
-    const out = transform.row.from ? transform.row.from(row) : row
+    const out = transform.row.from && !query.untransformed ? transform.row.from(row) : row
     query.forEachFn
       ? query.forEachFn(out, result)
       : result[result.length] = out
@@ -1031,7 +1068,7 @@ export function Connection(ready, options, events) {
     result.state = connection.backend
     result.statement = item
     item.query && (item.query.source = item)
-    item.kind === 'simple' || (result.columns = result.columns || item.columns)
+    item.kind === 'simple' || (result.columns = result.columns || shown(item, item.columns))
 
     item.final && (item.stream && Object.assign(item.stream, { count, command }), item.final(), item.final = null)
     item.kind !== 'simple' && (item.completed = true)
@@ -1106,7 +1143,7 @@ export function Connection(ready, options, events) {
   }
 
   function ReadyForQuery(x, start) {
-    status = p.readyForQuery(x, start)
+    connection.status = status = p.readyForQuery(x, start)
     frames.own(false)
     const item = sent.shift()
     options.scheduler && timed(item)
@@ -1115,7 +1152,7 @@ export function Connection(ready, options, events) {
     item.trace && traced--
     item.kind === 'internal' && (rolling = false)
     status !== 'I' && !rolling && !item.lease && !connection.lease && options.max !== 1 && unsafe(item)
-    blocker === item && (blocker = null)
+    connection.blocker === item && (connection.blocker = null)
     settle(item)
     item.entry && item.entry.owner === item && (item.entry.owner = null)
     while (sent.length && sent[0].kind === 'local')
@@ -1379,11 +1416,11 @@ export function Connection(ready, options, events) {
     return () => {
       item.wanted = true
 
-      if (!frames.paused)
+      if (!frames.paused())
         return
 
-      frames.resume()
-      frames.paused || socket.resume()
+      wake()
+      frames.paused() || socket.resume()
     }
   }
 
@@ -1394,9 +1431,9 @@ export function Connection(ready, options, events) {
         return
 
       item.stream = null
-      if (frames.paused) {
-        frames.resume()
-        frames.paused || socket.resume()
+      if (frames.paused()) {
+        wake()
+        frames.paused() || socket.resume()
       }
     }
   }
@@ -1509,6 +1546,7 @@ function Exchange(kind, query, lease, write) {
     error: null,
     own: null,
     cancel: null,
+    halted: null,
     unanswered: null,
     silence: null,
     completed: false,
@@ -1521,6 +1559,10 @@ function Exchange(kind, query, lease, write) {
     reject: null,
     cost: undefined
   }
+}
+
+function dated(oid) {
+  return oid === 1184 || oid === 1114 || oid === 1082
 }
 
 function Entry(name, owner, oids) {
@@ -1543,10 +1585,10 @@ function Rows(columns) {
   return state
 }
 
-function Parsed(columns, parsers) {
+function Parsed(columns, parsers, decoder) {
   const state = Rows(columns)
       , list = columns.map(typeof parsers === 'function'
-        ? c => parsers(c) || null
+        ? (c, i) => parsers(c, i) || null
         : c => c.type in parsers ? parsers[c.type] || null : c.parser
       )
 
@@ -1559,7 +1601,7 @@ function Parsed(columns, parsers) {
   if (found)
     return found.state
 
-  const variant = { list, state: Rows(columns.map((c, i) => list[i] === c.parser ? c : { ...c, parser: list[i], decode: null })) }
+  const variant = { list, state: Rows(columns.map((c, i) => list[i] === c.parser ? c : { ...c, parser: list[i], decode: list[i] && decoder(c.type, list[i]) })) }
   variants.length === variety && variants.shift()
   variants.push(variant)
   return variant.state

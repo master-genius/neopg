@@ -106,7 +106,7 @@ export default function Subscribe(postgres, options) {
     })
 
     const query = sql.unsafe(`START_REPLICATION SLOT ${ slot } LOGICAL 0/0 (proto_version '1', publication_names '${ options.publications }')`)
-    query.catch(noop)
+    query.watch(null, noop)
     const stream = await query.writable()
     current = Stream(stream)
     state.pid = query.state && query.state.pid
@@ -399,7 +399,7 @@ function tuples(x, columns, xi, transform) {
 function parseEvent(x) {
   const [, command, path, key] = x.match(/^(\*|insert|update|delete|truncate)?:?([^.]+?\.?[^=]+)?=?(.+)?/i)
 
-  return (command || '*')
+  return (command ? command.toLowerCase() : '*')
        + (path ? ':' + (path.indexOf('.') === -1 ? 'public.' + path : path) : '')
        + (key ? '=' + key : '')
 }

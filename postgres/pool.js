@@ -13,6 +13,7 @@ export function Pool(options, types) {
   const { setTimeout, clearTimeout, now } = options.timers
       , statements = Statements(options.scheduler)
       , connections = new Set()
+      , list = []
       , waiting = Queue()
       , events = {
         parser: types.parser,
@@ -56,14 +57,15 @@ export function Pool(options, types) {
   const pool = {
     query,
     lease,
+    withdraw,
     cancel,
     end,
     close,
-    get stats() {
+    stats() {
       return {
         connections: connections.size,
         opening,
-        idle: [...connections].filter(x => x.inflight === 0 && !x.lease).length,
+        idle: [...connections].filter(x => inflight(x) === 0 && !x.lease).length,
         leased: [...connections].filter(x => x.lease).length,
         waiting: waiting.length
       }
@@ -251,66 +253,57 @@ export function Pool(options, types) {
     if (!job.q || connections.size + opening < options.max || connections.size === 0)
       return false
 
-    for (const c of connections) {
-      if (!c.copying)
+    for (let i = 0; i < list.length; i++) {
+      const x = list[i].blocker
+      if (!(x && x.streaming && x.open))
         return false
     }
     return true
   }
 
-  function quiet(c) {
-    return c.inflight === 0 || (!!c.typing && !c.typing.settled && c.inflight === 1)
-  }
-
-  function usable(c) {
-    return !c.closed && !c.closing && !c.lease && !c.releasing && !c.retiring && !c.exclusive && !c.loading
-  }
-
   function pick(job) {
     const statement = job.statement
         , any = !statement || !statement.name
+        , pipelined = !job.lease && !job.exclusive
 
     if (!typesLoaded && (eager ? job.lease || job.typed : job.typed))
       return (eager || need(), null)
 
     let best = null
+      , load = 0
+      , free = false
       , soon = false
+      , notables = false
 
-    for (const c of connections) {
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i]
       c.loading && !c.closed && (soon = true)
-      const free = usable(c)
-      if (free && quiet(c)) {
+      c.notables > 0 && (notables = true)
+      const n = usable(c) ? inflight(c) : -1
+      if (n === 0 || (n === 1 && typing(c))) {
         if (any || c.prepared.has(statement.name))
           return c
-        best = best && quiet(best) ? best : c
-      } else if (free && !job.lease && !job.exclusive
-        && c.inflight < options.max_pipeline && (!best || c.inflight < best.inflight)) {
+        free || (best = c, load = n, free = true)
+      } else if (n > 0 && pipelined && n < options.max_pipeline && (!best || n < load)) {
         best = c
+        load = n
       }
     }
 
-    if (best && quiet(best))
+    if (free)
       return best
 
     if (soon || (connections.size + opening < options.max && !failingSince))
       return null
 
-    best && options.scheduler && job.q && needed(job) && (best = scheduled(job) || best)
-    return best && opening && best.inflight >= Math.ceil(waiting.length / (opening + 1))
+    best && options.scheduler && job.q && (notables || needed(job)) && (best = scheduled(job) || best)
+    return best && opening && inflight(best) >= Math.ceil(waiting.length / (opening + 1))
       ? null
       : best
   }
 
   function needed(job) {
-    if (!job.q.cost || job.q.cost.est === undefined || job.q.cost.est >= notable)
-      return true
-
-    for (const c of connections) {
-      if (c.notable)
-        return true
-    }
-
-    return false
+    return !job.q.cost || job.q.cost.est === undefined || job.q.cost.est >= notable
   }
 
   function scheduled(job) {
@@ -321,8 +314,8 @@ export function Pool(options, types) {
       return soonest(t, Infinity, false)
 
     let heavy = 0
-    for (const c of connections)
-      c.inflight && c.heavy() && heavy++
+    for (let i = 0; i < list.length; i++)
+      list[i].heavies > 0 && inflight(list[i]) && heavy++
 
     decay(t)
     const reserve = Math.max(1, Math.min(Math.ceil(work.fast / 2000 * 1.5) + 1, connections.size - Math.ceil(work.slow / 2000)))
@@ -336,8 +329,9 @@ export function Pool(options, types) {
       , value = Infinity
       , ties = 0
 
-    for (const c of connections) {
-      const v = usable(c) && c.inflight < options.max_pipeline && (!heavy || c.heavy()) ? c.backlog(t) : Infinity
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i]
+          , v = usable(c) && inflight(c) < options.max_pipeline && (!heavy || c.heavies > 0) ? backlog(c, t) : Infinity
       if (v <= most && v < value)
         (best = c, value = v, ties = 1)
       else if (v <= most && v === value && v !== Infinity && Math.random() * ++ties < 1)
@@ -425,6 +419,7 @@ export function Pool(options, types) {
     const c = Connection(ready, options, events)
     c.index = ready.index || 0
     connections.add(c)
+    list.push(c)
     lifetime(c)
     listened(channels.pool) && event('open', c)
     typesLoaded || !eager || (typesLoading ? (c.loading = true) : loadTypes(c))
@@ -447,7 +442,7 @@ export function Pool(options, types) {
       return
 
     typesLoading = true
-    const idle = [...connections].find(x => !paused.has(x) && usable(x) && x.inflight === 0)
+    const idle = [...connections].find(x => !paused.has(x) && usable(x) && inflight(x) === 0)
     idle
       ? fetched(types.load(runner(idle)))
       : (options.open || startup)(options, signal, 0).then(ready => {
@@ -458,7 +453,7 @@ export function Pool(options, types) {
 
   function fetched(loading) {
     let failure = null
-    loading.then(() => typesLoaded = true, error => error instanceof PostgresError ? typesLoaded = true : failure = error).then(() => {
+    loading.then(() => typesLoaded = true, error => answered(error) ? typesLoaded = true : failure = error).then(() => {
       typesLoading = false
       events.typed = typesLoaded
       if (typesLoaded) {
@@ -483,6 +478,10 @@ export function Pool(options, types) {
     })
   }
 
+  function answered(error) {
+    return error instanceof PostgresError && !/^(08|57P)/.test(error.code)
+  }
+
   function resume() {
     const xs = [...paused]
     paused.clear()
@@ -494,7 +493,7 @@ export function Pool(options, types) {
     return text => new Promise((resolve, reject) => {
       const q = new Query([text], [], Object.assign(() => {}, { options }), { simple: true })
       q.executed = true
-      q.then(resolve, reject)
+      q.watch(resolve, reject)
       bound(c, q)
       c.simple(q, text)
     })
@@ -505,7 +504,7 @@ export function Pool(options, types) {
       return
 
     const timer = setTimeout(() => q.settled || c.cancel(q).catch(noop), options.query_timeout * 1000)
-    q.then(() => clearTimeout(timer), () => clearTimeout(timer))
+    q.watch(() => clearTimeout(timer), () => clearTimeout(timer))
   }
 
   function retype() {
@@ -529,11 +528,11 @@ export function Pool(options, types) {
     types.load(text => new Promise((resolve, reject) => {
       const q = new Query([text], [], Object.assign(() => {}, { options }), { simple: true })
       q.executed = true
-      q.then(resolve, reject)
+      q.watch(resolve, reject)
       types.named || (c.typing = q)
       bound(c, q)
       c.simple(q, text)
-    })).then(() => typesLoaded = true, error => error instanceof PostgresError
+    })).then(() => typesLoaded = true, error => answered(error)
       ? typesLoaded = true
       : error && error.code === 'TYPE_NOT_FOUND' && (typesError = error, typesFailed = now())
     ).then(() => {
@@ -579,7 +578,7 @@ export function Pool(options, types) {
     const life = typeof options.max_lifetime === 'function' ? options.max_lifetime() : options.max_lifetime
     life && (c.lifeTimer = unref(setTimeout(() => {
       c.retiring = true
-      c.inflight === 0 && !c.lease && c.close()
+      inflight(c) === 0 && !c.lease && c.close()
     }, life * 1000)))
     idle(c)
   }
@@ -591,14 +590,14 @@ export function Pool(options, types) {
       host: c ? c.host : null,
       port: c ? c.port : null,
       database: options.database,
-      stats: pool.stats,
+      stats: pool.stats(),
       ...extra
     })
   }
 
   function idle(c) {
     listened(channels.pool) && event('idle', c)
-    if (c.inflight || c.lease)
+    if (inflight(c) || c.lease)
       return
 
     options.unref_sockets && !c.loading && waiting.length === 0 && c.unref()
@@ -620,7 +619,7 @@ export function Pool(options, types) {
 
   function idled(c) {
     c.idleTimer = null
-    if (c.inflight || c.lease || c.closed)
+    if (inflight(c) || c.lease || c.closed)
       return
 
     if (connections.size <= options.min)
@@ -634,26 +633,26 @@ export function Pool(options, types) {
 
   function onready(c) {
     if (c.releasing) {
-      if (c.inflight)
+      if (inflight(c))
         return
 
       c.releasing = false
       if (c.status !== 'I')
         return c.close()
     }
-    if (c.inflight === 0 && !c.lease && (c.retiring || (ending && waiting.length === 0)))
+    if (inflight(c) === 0 && !c.lease && (c.retiring || (ending && waiting.length === 0)))
       return c.close()
 
     idle(c)
-    while (waiting.length > connections.size + opening && usable(c) && c.inflight < options.max_pipeline && plain(waiting.peek()))
+    while (waiting.length > connections.size + opening && usable(c) && inflight(c) < options.max_pipeline && plain(waiting.peek()))
       run(c, waiting.shift())
 
-    waiting.length && !c.lease && c.inflight < options.max_pipeline && drain()
+    waiting.length && !c.lease && inflight(c) < options.max_pipeline && drain()
     ending && waiting.length === 0 && finishing()
   }
 
   function onclose(c, error) {
-    connections.delete(c)
+    connections.delete(c) && list.splice(list.indexOf(c), 1)
     ;(c.loading || c.typing) && !signal.aborted && attempted(copy(error))
     paused.delete(c)
     ending || replacing.push((c.index + 1) % (options.path ? 1 : options.host.length))
@@ -677,9 +676,12 @@ export function Pool(options, types) {
     options.parameters[k] !== v && (options.parameters[k] = v, options.onparameter && options.onparameter(k, v))
   }
 
-  async function lease(kind) {
+  async function lease(kind, handle) {
     used = true
     await 1
+    if (handle && handle.cancelled)
+      throw withdrawn(kind)
+
     if (ending)
       throw Errors.connection('CONNECTION_ENDED', options, options.host[0], options.port[0])
 
@@ -691,7 +693,9 @@ export function Pool(options, types) {
       throw missing
 
     return new Promise((resolve, reject) => {
-      waiting.push(wait({ lease: true, kind, resolve, reject, queued: listened(channels.pool) ? now() : 0 }))
+      const job = wait({ lease: true, kind, resolve, reject, queued: listened(channels.pool) ? now() : 0 })
+      handle && (handle.job = job)
+      waiting.push(job)
       drain()
     })
   }
@@ -712,7 +716,7 @@ export function Pool(options, types) {
       error: null,
       connection: c,
       closed,
-      get released() { return released },
+      released: false,
       send(q) {
         if (c.closed)
           return q.reject(queryError(c.closed, q, options.debug))
@@ -722,20 +726,20 @@ export function Pool(options, types) {
 
         chain = chain.then(() => new Promise(resolve => {
           q.onwrite = resolve
-          q.then(resolve, resolve)
+          q.watch(resolve, resolve)
           query(q, x)
         }))
       },
       release() {
         if (released)
           return
-        released = true
+        x.released = released = true
         c.lease === x && (c.lease = null)
         listened(channels.pool) && event('release', c, { kind: job.kind })
         if (c.closed)
           return
 
-        if (c.inflight)
+        if (inflight(c))
           return (c.releasing = true)
 
         c.status === 'I' ? onready(c) : c.close()
@@ -753,6 +757,17 @@ export function Pool(options, types) {
 
   function ended(lease) {
     return Errors.generic('UNSAFE_TRANSACTION', 'The ' + lease.kind + ' has ended')
+  }
+
+  function withdraw(handle) {
+    handle.cancelled = true
+    const job = handle.job
+    job && waiting.remove(x => x === job) && reject(job, withdrawn(job.kind))
+    return Promise.resolve()
+  }
+
+  function withdrawn(kind) {
+    return Errors.generic('57014', 'canceling the ' + kind + ' waiting for a connection due to user request')
   }
 
   function cancel(q) {
@@ -787,7 +802,7 @@ export function Pool(options, types) {
       return
 
     if (waiting.length === 0)
-      connections.forEach(c => c.inflight === 0 && !c.lease && c.close())
+      connections.forEach(c => inflight(c) === 0 && !c.lease && c.close())
 
     if (connections.size === 0 && opening === 0 && waiting.length) {
       const error = Errors.connection('CONNECTION_ENDED', options, options.host[0], options.port[0])
@@ -823,34 +838,52 @@ export function Pool(options, types) {
   }
 }
 
-export function Queue() {
-  let xs = []
-    , head = 0
-
-  return {
-    get length() { return xs.length - head },
-    push: x => xs.push(x),
-    peek: () => xs[head],
-    shift() {
-      const x = xs[head]
-      xs[head++] = undefined
-      head === xs.length ? (xs = [], head = 0) : head > 1024 && head * 2 > xs.length && (xs = xs.slice(head), head = 0)
-      return x
-    },
-    take() {
-      const all = xs.slice(head)
-      xs = []
-      head = 0
-      return all
-    },
-    remove(fn) {
-      for (let i = head; i < xs.length; i++) {
-        if (fn(xs[i]))
-          return (xs.splice(i, 1), true)
-      }
-      return false
-    }
+class Waiting {
+  constructor() {
+    this.xs = []
+    this.head = 0
   }
+
+  get length() {
+    return this.xs.length - this.head
+  }
+
+  push(x) {
+    return this.xs.push(x)
+  }
+
+  peek() {
+    return this.xs[this.head]
+  }
+
+  shift() {
+    const xs = this.xs
+        , x = xs[this.head]
+    xs[this.head++] = undefined
+    this.head === xs.length
+      ? (this.xs = [], this.head = 0)
+      : this.head > 1024 && this.head * 2 > xs.length && (this.xs = xs.slice(this.head), this.head = 0)
+    return x
+  }
+
+  take() {
+    const all = this.xs.slice(this.head)
+    this.xs = []
+    this.head = 0
+    return all
+  }
+
+  remove(fn) {
+    for (let i = this.head; i < this.xs.length; i++) {
+      if (fn(this.xs[i]))
+        return (this.xs.splice(i, 1), true)
+    }
+    return false
+  }
+}
+
+export function Queue() {
+  return new Waiting()
 }
 
 const limit = 2000
@@ -910,7 +943,7 @@ function Statements(scheduler) {
     if (x)
       return x
 
-    texts.set(text, x = { text, est: undefined, alone: undefined })
+    texts.set(text, x = { text, est: undefined, alone: undefined, params: undefined })
     texts.size > limit && texts.delete(texts.keys().next().value)
     return x
   }
@@ -920,29 +953,47 @@ function Statements(scheduler) {
       return unnamed(built.text)
 
     const tagged = !built.dynamic && (templates.get(built.strings) || set(built.strings))
-        , cached = tagged && tagged.get(built.types)
+        , oids = built.oids
+
+    if (tagged && tagged.last && tagged.last.live && same(tagged.oids, oids))
+      return (tagged.last.used = clock++, tagged.last)
+
+    const types = oids.join()
+        , cached = tagged && tagged.map.get(types)
 
     if (cached && cached.live)
-      return (cached.used = clock++, cached)
+      return (cached.used = clock++, tagged.oids = oids, tagged.last = cached)
 
-    const key = built.types + '\0' + built.text
+    const key = types + '\0' + built.text
     let statement = map.get(key)
     statement ? statement.used = clock++ : statement = add(key, built.text)
-    tagged && tagged.set(built.types, statement)
+    tagged && (tagged.map.set(types, statement), tagged.oids = oids, tagged.last = statement)
     return statement
+  }
+
+  function same(a, b) {
+    if (a.length !== b.length)
+      return false
+
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i])
+        return false
+    }
+
+    return true
   }
 
   function unnamed(text) {
     return {
       key: null, live: false, name: '', text, ends: undefined, shape: undefined, version: 0, used: 0,
-      cost: scheduler ? known(text) : null
+      cost: scheduler ? known(text) : null, seen: known(text)
     }
   }
 
   function add(key, text) {
     const statement = {
       key, live: true, name: prefix + counter++, text, ends: undefined, shape: undefined, version: 0, used: clock++,
-      cost: { est: undefined }, alone: undefined
+      cost: { est: undefined }, alone: undefined, seen: known(text)
     }
     map.set(key, statement)
     map.size > limit && evict()
@@ -958,7 +1009,7 @@ function Statements(scheduler) {
   }
 
   function set(strings) {
-    const x = new Map()
+    const x = { map: new Map(), oids: null, last: null }
     templates.set(strings, x)
     return x
   }
@@ -967,4 +1018,31 @@ function Statements(scheduler) {
     map.forEach(x => x.live = false)
     map.clear()
   }
+}
+
+function inflight(c) {
+  return c.sent.length + c.pending.length
+}
+
+function typing(c) {
+  return !!c.typing && !c.typing.settled
+}
+
+function exclusive(c) {
+  const x = c.blocker
+  return x !== null && !!(x.flushing || x.streaming || x.alone)
+}
+
+function usable(c) {
+  return !c.closed && !c.closing && !c.lease && !c.releasing && !c.retiring && !c.loading && !exclusive(c)
+}
+
+function backlog(c, t) {
+  const sent = c.sent
+  if (sent.length === 0)
+    return c.pending.length === 0 ? (c.weight = 0, c.heavies = 0, 0) : c.weight
+
+  const e = sent[0].cost || 0
+      , elapsed = t - c.headSince
+  return c.weight - e + (elapsed < e ? e - elapsed : elapsed)
 }

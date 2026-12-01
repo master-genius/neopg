@@ -16,7 +16,7 @@ import {
 } from './types.js'
 
 import { Identifier, Builder, escapeIdentifier } from './build.js'
-import { Query, CLOSE } from './query.js'
+import { Query, CLOSE, chained } from './query.js'
 import { Pool } from './pool.js'
 import { Errors, PostgresError } from './errors.js'
 import Subscribe from './subscribe.js'
@@ -63,7 +63,7 @@ function Postgres(a, b) {
 
   Object.defineProperties(sql, {
     parameters: { get: () => options.parameters, enumerable: true },
-    stats: { get: () => pool.stats, enumerable: true }
+    stats: { get: () => pool.stats(), enumerable: true }
   })
 
   Object.assign(sql, {
@@ -180,20 +180,40 @@ function Postgres(a, b) {
     throw Errors.generic('ARRAY_REMOVED', 'sql.array() is removed in v4, pass the array as it is')
   }
 
-  async function reserve() {
-    const lease = await pool.lease('reserve')
-        , reserved = Sql(Object.assign(q => lease.send(q), { cancel: pool.cancel }))
+  function reserve() {
+    const handle = {}
+    return cancellable(pool.lease('reserve', handle).then(lease => {
+      const reserved = Sql(Object.assign(q => lease.send(q), { cancel: pool.cancel }))
+      reserved.release = () => lease.release()
+      Symbol.dispose && (reserved[Symbol.dispose] = reserved.release)
+      Symbol.asyncDispose && (reserved[Symbol.asyncDispose] = async() => reserved.release())
+      return reserved
+    }, chained), handle)
+  }
 
-    reserved.release = () => lease.release()
-    Symbol.dispose && (reserved[Symbol.dispose] = reserved.release)
-    Symbol.asyncDispose && (reserved[Symbol.asyncDispose] = async() => reserved.release())
-    return reserved
+  function cancellable(promise, handle) {
+    promise.cancel = () => pool.withdraw(handle)
+    promise.signal = signal => {
+      if (!signal)
+        return promise
+
+      if (signal.aborted)
+        return (promise.cancel(), promise)
+
+      const abort = () => promise.cancel()
+          , remove = () => signal.removeEventListener('abort', abort)
+      signal.addEventListener('abort', abort, { once: true })
+      promise.then(remove, remove)
+      return promise
+    }
+    return promise
   }
 
   function begin(mode, fn) {
     !fn && (fn = mode, mode = '')
+    const handle = {}
     if (!active(channels.transaction))
-      return transaction(mode, fn, null)
+      return cancellable(transaction(mode, fn, null, handle), handle)
 
     const context = {
       mode,
@@ -205,19 +225,19 @@ function Postgres(a, b) {
       outcome: null
     }
     let promise
-    start(channels.transaction, context, () => promise = transaction(mode, fn, context))
+    start(channels.transaction, context, () => promise = transaction(mode, fn, context, handle))
 
-    return promise.then(
+    return cancellable(promise.then(
       result => (finish(channels.transaction, context, null, result), result),
       error => {
         finish(channels.transaction, context, error)
         throw error
       }
-    )
+    ), handle)
   }
 
-  async function transaction(mode, fn, context) {
-    const lease = await pool.lease('transaction')
+  async function transaction(mode, fn, context, handle) {
+    const lease = await pool.lease('transaction', handle).catch(chained)
 
     let savepoints = 0
       , prepare = null
@@ -230,9 +250,10 @@ function Postgres(a, b) {
 
     try {
       await control(lease, 'begin ' + mode.replace(/[^a-z ]/ig, ''))
-      const done = scope(fn)
-      done.catch(() => {})
-      return await Promise.race([done, lease.closed])
+      return await new Promise((resolve, reject) => {
+        scope(fn).then(resolve, reject)
+        lease.closed.then(null, reject)
+      })
     } finally {
       lease.release()
     }
@@ -254,7 +275,7 @@ function Postgres(a, b) {
               return q.reject(after || (after = rolledBack()))
             if (over())
               return q.reject(Errors.generic('UNSAFE_TRANSACTION', 'The transaction has ended'))
-            q.catch(e => uncaught || (uncaught = e))
+            q.watch(null, e => uncaught || (uncaught = e))
             lease.send(q)
           }, { cancel: pool.cancel }))
 
@@ -361,6 +382,7 @@ function Listen(options) {
   let sql = null
     , closing = null
     , alive = null
+    , open = false
 
   return {
     listen,
@@ -382,6 +404,7 @@ function Listen(options) {
       fetch_types: false,
       no_subscribe: true,
       onclose() {
+        open = false
         if (closing)
           return
 
@@ -397,6 +420,10 @@ function Listen(options) {
     channel.timer = null
     channel.result = start(name)
     channel.result.then(result => {
+      open = true
+      if (!channels.has(name))
+        return sql`unlisten ${ sql.identifier(name) }`.catch(() => {})
+
       Object.assign(channel.state, result.state)
       channel.listeners.forEach(l => l.onlisten && l.onlisten())
     }, () => {
@@ -439,6 +466,7 @@ function Listen(options) {
       channels.size || release()
       throw error
     }
+    open = true
     Object.assign(channel.state, result.state)
     listener.onlisten && listener.onlisten()
 
@@ -448,17 +476,17 @@ function Listen(options) {
       if (!channel.listeners.delete(listener) || channel.listeners.size)
         return
 
-      channels.get(name) === channel && channels.delete(name)
+      if (channels.get(name) === channel) {
+        channels.delete(name)
+        channel.timer && options.timers.clearTimeout(channel.timer)
+      }
       channels.size || release()
       const x = sql
 
-      if (closing || !x)
+      if (closing || !x || !open)
         return
 
-      await x`unlisten ${ x.identifier(name) }`.catch(e => {
-        if (!/^CONNECTION_/.test(e.code))
-          throw e
-      })
+      await x`unlisten ${ x.identifier(name) }`.catch(() => {})
     }
   }
 }
@@ -481,7 +509,7 @@ function parseOptions(a, b) {
   const files = certificates(query)
 
   const ints = [
-    'idle_timeout', 'connect_timeout', 'max_lifetime', 'max_pipeline', 'backoff', 'keep_alive', 'min',
+    'idle_timeout', 'connect_timeout', 'max_lifetime', 'max_pipeline', 'backoff', 'keep_alive', 'max', 'min',
     'queue_timeout', 'query_timeout', 'cancel_timeout'
   ]
   const defaults = {
@@ -490,6 +518,7 @@ function parseOptions(a, b) {
     ssl             : false,
     sslnegotiation  : null,
     channel_binding : 'prefer',
+    require_auth    : null,
     idle_timeout    : null,
     connect_timeout : 30,
     queue_timeout   : 0,
@@ -511,16 +540,20 @@ function parseOptions(a, b) {
 
   const options = {
     host            : targets.map(x => x[0]),
-    port            : Array.isArray(port) ? port : targets.map(x => o.port || query.port ? +port : x[1] || +port),
-    path            : o.path || targets[0][0].indexOf('/') > -1 && targets[0][0] + '/.s.PGSQL.' + (targets[0][1] || port),
+    port            : ports(port, targets, o.port || query.port),
+    path            : o.path || targets[0][0].indexOf('/') > -1 && targets[0][0] + '/.s.PGSQL.' + (targets[0][1] || String(port).split(',')[0]),
     database        : o.database || o.db || (url.url.pathname || '').slice(1) || env.PGDATABASE || (typeof user === 'function' ? null : user),
     user            : user,
     pass            : o.pass || o.password || url.url.password || env.PGPASSWORD || '',
     ...Object.entries(defaults).reduce(
       (acc, [k, d]) => {
-        const value = k in o && o[k] !== undefined ? o[k] : k in query
-          ? (query[k] === 'disable' || query[k] === 'false' ? false : query[k])
-          : k === 'ssl' && env.PGSSLMODE || env['PG' + k.toUpperCase()] || d
+        const fromEnv = k === 'ssl' && env.PGSSLMODE || env['PG' + k.toUpperCase()]
+        const raw = k in query ? query[k] : fromEnv
+        const value = k in o && o[k] !== undefined
+          ? o[k]
+          : k in query || fromEnv
+            ? (raw === 'disable' || raw === 'false' ? false : raw)
+            : d
         acc[k] = typeof value === 'string' && ints.includes(k)
           ? +value
           : value
@@ -536,6 +569,7 @@ function parseOptions(a, b) {
     types           : o.types || {},
     target_session_attrs: tsa(o, url.url, env),
     channel_binding : binding(o, url.url, env),
+    require_auth    : requireAuth(o, url.url, env),
     onnotice        : o.onnotice,
     onnotify        : o.onnotify,
     onclose         : o.onclose,
@@ -563,6 +597,7 @@ function parseOptions(a, b) {
   options.ssl = withCertificates(options.ssl, files)
   options.infer = options.infer === true || options.infer === 'true'
   options.max === 1 && (options.scheduler = false)
+  options.max_pipeline >= 1 || (options.max_pipeline = 1)
   return options
 }
 
@@ -605,6 +640,21 @@ function binding(o, url, env) {
     return x
 
   throw new Error('channel_binding ' + x + ' is not supported')
+}
+
+const authMethods = ['password', 'md5', 'gss', 'sspi', 'scram-sha-256', 'none']
+
+function requireAuth(o, url, env) {
+  const x = o.require_auth || url.searchParams.get('require_auth') || env.PGREQUIREAUTH || null
+  if (!x)
+    return null
+
+  const methods = x.split(',').map(x => x.trim())
+      , negated = methods[0][0] === '!'
+  if (methods.every(m => (m[0] === '!') === negated && authMethods.includes(negated ? m.slice(1) : m)))
+    return x
+
+  throw new Error('require_auth ' + x + ' is not supported')
 }
 
 function backoff(retries) {
@@ -664,6 +714,20 @@ function decode(x) {
   } catch (_) {
     return x
   }
+}
+
+function ports(port, targets, given) {
+  if (Array.isArray(port))
+    return port
+
+  const list = String(port).split(',').map(x => +x)
+  if (list.length > 1 && list.length !== targets.length)
+    throw new Error('could not match ' + list.length + ' port numbers to ' + targets.length + ' hosts')
+
+  return targets.map((x, i) => {
+    const p = list.length > 1 ? list[i] : list[0]
+    return given ? p : x[1] || p
+  })
 }
 
 function hosts(o, query, url, env) {
